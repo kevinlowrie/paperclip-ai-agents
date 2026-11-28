@@ -20,6 +20,7 @@ export const adapterExecutionControls = new Map<
 export interface LocalProcessStopState {
   phase: "preparing" | "dispatch_started" | "stopped_before_dispatch";
   owner?: object;
+  acknowledged?: boolean;
 }
 export const localProcessStopStates = new WeakMap<AbortSignal, LocalProcessStopState>();
 

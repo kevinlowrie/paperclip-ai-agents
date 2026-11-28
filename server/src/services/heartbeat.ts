@@ -25320,11 +25320,12 @@ export function heartbeatService(
           processRunCancellationSettlements.get(run.id) ??
           failedProcessRunCancellations.get(run.id);
         await processCancellation?.settled;
+        const failedRegisteredStop = processCancellation?.failed && processCancellation.completed;
         let outcome: RunSessionOutcome;
         const latestRun = await getRun(run.id);
         if (isHeartbeatRunTerminalStatus(latestRun?.status)) {
           outcome = latestRun.status;
-        } else if (processCancellation?.failed && processCancellation.completed) {
+        } else if (failedRegisteredStop) {
           outcome = "failed";
         } else if (executionControl.controller.signal.aborted) {
           outcome = "cancelled";
@@ -25496,6 +25497,10 @@ export function heartbeatService(
                   ? parseObject(latestRun?.resultJson)
                   : {}),
                 ...parseObject(adapterResult.resultJson),
+                ...(failedRegisteredStop ? {
+                  cancellation: latestRun?.resultJson?.cancellation,
+                  executionCancellation: latestRun?.resultJson?.executionCancellation,
+                } : {}),
                 ...(adapterResult.executionRecovery
                   ? { executionRecovery: adapterResult.executionRecovery }
                   : {}),
@@ -25826,7 +25831,9 @@ export function heartbeatService(
           if (!conversationSettled) {
             await handleIssueReviewPathDisposition(livenessRun);
             if (livenessRun.runtimeMode !== "native") {
-              await recovery.reconcileLegacyContinuation(livenessRun.id);
+              if (!localProcessStopStates.get(executionControl.controller.signal)?.acknowledged) {
+                await recovery.reconcileLegacyContinuation(livenessRun.id);
+              }
             } else {
               await handleRunLivenessContinuation(livenessRun);
               await handleSuccessfulRunHandoff(
@@ -26143,13 +26150,13 @@ export function heartbeatService(
         });
 
         const failedStop = failedProcessRunCancellations.get(run.id);
-        const stoppedDuringFailure = executionControl.controller.signal.aborted &&
-          !(failedStop?.failed && failedStop.completed);
-        const stopSnapshot = stoppedDuringFailure ? await getRun(run.id) : null;
+        const failedRegisteredStop = failedStop?.failed && failedStop.completed;
+        const stoppedDuringFailure = executionControl.controller.signal.aborted && !failedRegisteredStop;
+        const stopSnapshot = stoppedDuringFailure || failedRegisteredStop ? await getRun(run.id) : null;
         const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
         const failedRunWrite = await setRunStatusIfRunning(run.id, failureOutcome, {
           error: message,
-          errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
+          errorCode: (stoppedDuringFailure ? stopSnapshot?.errorCode : null) ?? failureErrorCode,
           finishedAt: new Date(),
           resultJson: mergeRunStopMetadataForAgent(agent, failureOutcome, {
             errorCode: failureErrorCode,
@@ -26740,6 +26747,16 @@ export function heartbeatService(
       // Terminalization precedes lease and adapter cleanup. Only now is the
       // owner gone; retry pending input for ordinary completions as well as Stop.
       if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
+        if (
+          localProcessStopStates.get(executionControl.controller.signal)?.acknowledged &&
+          !processRunCancellationSettlements.has(run.id)
+        ) {
+          // Stop gave up waiting, but this executor finally settled. Release
+          // its issue lock through ordinary admission without replaying work.
+          await releaseIssueExecutionAndPromote(latestRun, { suppressImmediateRecovery: true }).catch(err => {
+            logger.error({ err, runId: run.id }, "failed to release legacy Stop after executor cleanup");
+          });
+        }
         const [pending] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
           eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -26775,6 +26792,11 @@ export function heartbeatService(
     run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
     options: { suppressImmediateRecovery?: boolean } = {},
   ) {
+    const control = adapterExecutionControls.get(run.id);
+    if (control && localProcessStopStates.get(control.controller.signal)?.acknowledged) {
+      // A verified process is gone, but its executor still owns cleanup.
+      return;
+    }
     try {
       const source = await getRun(run.id);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
@@ -29479,8 +29501,15 @@ export function heartbeatService(
       !CANCELLABLE_HEARTBEAT_RUN_STATUSES.includes(
         run.status as (typeof CANCELLABLE_HEARTBEAT_RUN_STATUSES)[number],
       )
-    )
+    ) {
+      // A previous Stop can time out waiting for post-write cleanup. Preserve
+      // the same cleanup barrier on a retry while that exact owner is live.
+      const active = adapterExecutionControls.get(run.id);
+      if (active && localProcessStopStates.get(active.controller.signal)?.acknowledged) {
+        await waitForAdapterStop(active.settled);
+      }
       return run;
+    }
     const agent = await getAgent(run.agentId);
     const errorCode = options.errorCode ?? "cancelled";
     const cancellation = requestedRunCancellation(options.resultJson ?? {}, reason);
@@ -29542,6 +29571,14 @@ export function heartbeatService(
 
     let finishRegisteredStop: (() => void) | undefined;
     let processCancellationSettlement: ProcessCancellationSettlement | undefined;
+    const releaseRegisteredStop = () => {
+      if (!finishRegisteredStop) return;
+      if (processRunCancellationSettlements.get(run.id) === processCancellationSettlement) {
+        processRunCancellationSettlements.delete(run.id);
+      }
+      finishRegisteredStop();
+      finishRegisteredStop = undefined;
+    };
     try {
       let releaseProcessCancellation: (() => void) | undefined;
       processCancellationSettlement =
@@ -29688,7 +29725,7 @@ export function heartbeatService(
                   parseObject(current?.resultJson),
                 )
               : {};
-          return await setRunStatusFromLive(
+          const stopWrite = await setRunStatusFromLive(
             run.id,
             "cancelled",
             pendingNativeRetry
@@ -29741,6 +29778,14 @@ export function heartbeatService(
                 : {}),
             },
           );
+          if (
+            registeredAdapterSettlement && localStopState &&
+            stopWrite.run?.status === "cancelled" &&
+            parseObject(stopWrite.run.resultJson?.executionCancellation).state === "acknowledged"
+          ) {
+            localStopState.acknowledged = true;
+          }
+          return stopWrite;
         } catch (error) {
           if (processCancellationSettlement) {
             processCancellationSettlement.failed = true;
@@ -29779,12 +29824,10 @@ export function heartbeatService(
           runtimeMode: run.runtimeMode,
           abortRequested: control.controller.signal.aborted,
         });
-        if (
-          cancelled?.status !== "cancelled" ||
-          parseObject(cancelled.resultJson?.executionCancellation).state !== "acknowledged"
-        ) {
-          throw unverifiedStop();
-        }
+        if (!localStopState?.acknowledged) throw unverifiedStop();
+        // Duplicate Stops share the proof and cleanup result. Release them
+        // before taking scheduler locks that a duplicate caller may hold.
+        releaseRegisteredStop();
       }
 
       if (cancellation.updated && cancelled) {
@@ -29809,17 +29852,13 @@ export function heartbeatService(
       }
       return cancelled;
     } catch (error) {
-      if (registeredAdapterSettlement && processCancellationSettlement) {
+      if (finishRegisteredStop && processCancellationSettlement) {
         processCancellationSettlement.failed = true;
         processCancellationSettlement.error = error;
       }
       throw error;
     } finally {
-      if (registeredAdapterSettlement &&
-          processRunCancellationSettlements.get(run.id) === processCancellationSettlement) {
-        processRunCancellationSettlements.delete(run.id);
-      }
-      finishRegisteredStop?.();
+      releaseRegisteredStop();
       stopOwnership?.release();
     }
   }
