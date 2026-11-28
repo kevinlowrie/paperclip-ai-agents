@@ -8024,6 +8024,119 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     },
   );
 
+  it("keeps a stopped local process's issue owned until executor cleanup settles", async () => {
+    const actualProcess = await vi.importActual<
+      typeof import("../adapters/process/execute.js")
+    >("../adapters/process/execute.js");
+    const { companyId, agentId, runId, issueId } = await seedRunFixture({
+      adapterType: "process", agentStatus: "idle", runStatus: "queued", runtimeMode: "legacy",
+    });
+    await db.update(agents).set({ adapterConfig: {
+      command: process.execPath,
+      args: ["-e", "process.on('SIGTERM', () => process.exit(0)); console.log('ready'); setInterval(() => {}, 1000)"],
+      graceSec: 1,
+    } }).where(eq(agents.id, agentId));
+    let childReady = false;
+    mockAdapterExecute.mockImplementationOnce((async (input: unknown) => {
+      const context = input as Parameters<typeof actualProcess.execute>[0];
+      return actualProcess.execute({
+        ...context,
+        onLog: async (stream, text) => {
+          await context.onLog(stream, text);
+          if (text.includes("ready")) childReady = true;
+        },
+      });
+    }) as typeof mockAdapterExecute);
+    const adapterRunIds = () => mockAdapterExecute.mock.calls.map(
+      ([input]) => (input as { runId?: string } | undefined)?.runId,
+    );
+    const releaseCleanup = Promise.withResolvers<void>();
+    let cleanupEntered = false;
+    const originalFactory = instructionWorkingCopies.agentInstructionWorkingCopyService;
+    const factory = vi.spyOn(instructionWorkingCopies, "agentInstructionWorkingCopyService")
+      .mockImplementation((...args) => {
+        const service = originalFactory(...args);
+        return { ...service, release: async (company, run) => {
+          if (company === companyId && run === runId && (await heartbeat.getRun(runId))?.status === "cancelled") {
+            cleanupEntered = true;
+            await releaseCleanup.promise;
+          }
+          return service.release(company, run);
+        } };
+      });
+    const heartbeat = heartbeatService(db);
+    const successorId = randomUUID();
+    const readIssueOwner = () => db.select({
+      executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+    }).from(issues).where(eq(issues.id, issueId)).then(([issue]) => issue);
+    let stopSettled = false;
+    let stopping: ReturnType<typeof heartbeat.cancelRun> | undefined;
+    try {
+      await heartbeat.resumeQueuedRuns();
+      const owned = await waitForValue(async () => runningProcesses.get(runId));
+      expect(owned?.child.pid).toBeTruthy();
+      childProcesses.add(owned!.child);
+      expect(await waitForValue(async () => childReady)).toBe(true);
+      expect(adapterExecutionControls.has(runId)).toBe(true);
+      expect(await readIssueOwner()).toEqual({ executionRunId: runId, checkoutRunId: runId });
+      await db.insert(heartbeatRuns).values({
+        id: successorId, companyId, agentId, status: "queued",
+        contextSnapshot: { issueId, wakeReason: "issue_commented" },
+      });
+      stopping = heartbeat.cancelRun(runId, "Stop owned local task")
+        .finally(() => { stopSettled = true; });
+      void stopping.catch(() => undefined);
+      expect(await waitForValue(async () => cleanupEntered)).toBe(true);
+      expect(await heartbeat.getRun(runId)).toMatchObject({
+        status: "cancelled",
+        resultJson: { executionCancellation: { state: "acknowledged" } },
+      });
+      expect(await readIssueOwner()).toEqual({ executionRunId: runId, checkoutRunId: runId });
+      await heartbeatService(db).resumeQueuedRuns();
+      const successor = await heartbeat.getRun(successorId);
+      expect(successor).toMatchObject({ startedAt: null });
+      if (successor?.status !== "queued") {
+        expect(successor).toMatchObject({
+          status: "cancelled", errorCode: "execution_reconciliation_required",
+        });
+      }
+      expect(adapterRunIds()).not.toContain(successorId);
+      expect(await readIssueOwner()).toEqual({ executionRunId: runId, checkoutRunId: runId });
+      expect(stopSettled).toBe(false);
+
+      releaseCleanup.resolve();
+      await vi.waitFor(() => expect(stopSettled).toBe(true), { timeout: 3_000 });
+      expect((await stopping)?.status).toBe("cancelled");
+      expect(await readIssueOwner()).toEqual({ executionRunId: null, checkoutRunId: null });
+      const [hold] = await db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.cause, "legacy_execution_requires_reconciliation"),
+      ));
+      expect(hold).toMatchObject({ status: "active", ownerType: "board", evidence: { runId } });
+      expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({
+        runId, recoveryActionId: hold!.id,
+      });
+      await heartbeat.resumeQueuedRuns();
+      expect(await heartbeat.getRun(successorId)).toMatchObject({
+        status: "cancelled", errorCode: "execution_reconciliation_required",
+      });
+      expect(adapterRunIds()).not.toContain(successorId);
+    } finally {
+      releaseCleanup.resolve();
+      try {
+        if (!stopping) runningProcesses.get(runId)?.child.kill("SIGKILL");
+        await heartbeat.waitForRunExecutionDrain(runId);
+        if (stopping) {
+          await vi.waitFor(() => expect(stopSettled).toBe(true), { timeout: 3_000 });
+          await stopping.catch(() => undefined);
+        }
+      } finally {
+        factory.mockRestore();
+      }
+    }
+  });
+
   it("stops a registered local process before spawn without dispatching work", async () => {
     const actualProcess = await vi.importActual<
       typeof import("../adapters/process/execute.js")

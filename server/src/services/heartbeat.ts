@@ -12955,6 +12955,7 @@ export function heartbeatService(
     fromStatuses: string[],
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
+    options: { retainIssueOwnership?: boolean } = {},
   ) {
     // fromStatuses can name a terminal status as its own source (for example,
     // an idempotent "still failed" patch), so the write below is not always a
@@ -13000,6 +13001,7 @@ export function heartbeatService(
             status,
             patch,
             fromStatuses,
+            retainIssueOwnership: options.retainIssueOwnership,
           })
         : await db
             .update(heartbeatRuns)
@@ -20422,6 +20424,7 @@ export function heartbeatService(
     let runScratch: HeartbeatRunScratch | null = null;
     let githubLauncherLocation:
       Parameters<typeof cleanupGitHubOperationLaunchers>[0] | null = null;
+    let deferredStopReview: typeof heartbeatRuns.$inferSelect | undefined;
     let nativeSessionResumeScheduled = false;
     let nativeOwnershipHeld = false;
     let nativeInstructionReservation: Awaited<ReturnType<typeof reserveWarmNativeInstructionDirectory>> = null;
@@ -25829,11 +25832,16 @@ export function heartbeatService(
                 .resumeSessionGoalHeartbeat === true,
           });
           if (!conversationSettled) {
-            await handleIssueReviewPathDisposition(livenessRun);
+            const registeredLocalStop = localProcessStopStates.get(executionControl.controller.signal)?.acknowledged;
+            if (registeredLocalStop) {
+              // A stalled review can enqueue recovery. Run that policy only
+              // after the exact Stop's executor gives up its cleanup lease.
+              deferredStopReview = livenessRun;
+            } else {
+              await handleIssueReviewPathDisposition(livenessRun);
+            }
             if (livenessRun.runtimeMode !== "native") {
-              if (!localProcessStopStates.get(executionControl.controller.signal)?.acknowledged) {
-                await recovery.reconcileLegacyContinuation(livenessRun.id);
-              }
+              if (!registeredLocalStop) await recovery.reconcileLegacyContinuation(livenessRun.id);
             } else {
               await handleRunLivenessContinuation(livenessRun);
               await handleSuccessfulRunHandoff(
@@ -26746,6 +26754,11 @@ export function heartbeatService(
       }
       // Terminalization precedes lease and adapter cleanup. Only now is the
       // owner gone; retry pending input for ordinary completions as well as Stop.
+      if (deferredStopReview) {
+        await handleIssueReviewPathDisposition(deferredStopReview).catch(err => {
+          logger.error({ err, runId: run.id }, "failed to handle legacy Stop review after executor cleanup");
+        });
+      }
       if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
         if (
           localProcessStopStates.get(executionControl.controller.signal)?.acknowledged &&
@@ -29777,6 +29790,8 @@ export function heartbeatService(
                   }
                 : {}),
             },
+            undefined,
+            { retainIssueOwnership: Boolean(registeredAdapterSettlement) },
           );
           if (
             registeredAdapterSettlement && localStopState &&
