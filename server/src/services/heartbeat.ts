@@ -50,6 +50,7 @@ import {
   adapterExecutionControls,
   captureAdapterStopOwnership,
   createAdapterExecutionControl,
+  localProcessStopStates,
   registerAdapterExecutionControl,
   waitForAdapterStop,
 } from "./adapter-execution-control.js";
@@ -1282,25 +1283,20 @@ const SESSIONED_LOCAL_ADAPTERS = new Set([
 // Routes and the scheduler construct separate heartbeatService instances, but
 // they must agree on in-process adapter executions when reaping stale runs.
 const activeRunExecutions = new Set<string>();
-// A legacy process adapter's signal exit can race the operator cancellation CAS while
-// its owned process group is still being joined. Keep that exit from becoming
-// a successful result (or a competing failure) before Stop settles. This is an
-// in-process ordering barrier, not durable cancellation or provider authority.
-// Embedded adapters use their own cancellation control and acknowledgement.
-const processRunCancellationSettlements = new Map<
-  string,
-  {
-    settled: Promise<void>;
-    failed: boolean;
-    error?: unknown;
-  }
->();
+// Keep a child exit from racing the verified Stop write. Registered local
+// processes also retain the Stop owner until the executor releases its lease.
+interface ProcessCancellationSettlement {
+  settled: Promise<void>;
+  completed?: Promise<void>;
+  failed: boolean;
+  error?: unknown;
+}
+const processRunCancellationSettlements = new Map<string, ProcessCancellationSettlement>();
 // Keep failed Stop evidence until the exact executor exits, independently of
 // the active owner barrier. A later Stop may retry a still-owned live child.
-const failedProcessRunCancellations = new Map<
-  string,
-  { settled: Promise<void>; failed: boolean; error?: unknown }
->();
+const failedProcessRunCancellations = new Map<string, ProcessCancellationSettlement>();
+// Raw adapter settlement precedes heartbeat terminalization and lease cleanup.
+const legacyAdapterSettlements = new WeakMap<AbortSignal, Promise<void>>();
 // Background heartbeat executions are dispatched fire-and-forget (see
 // startNextQueuedRunForAgent), so the promise that resolves once a run's DB
 // writes are fully flushed is otherwise unobservable. Track those promises here
@@ -12977,6 +12973,7 @@ export function heartbeatService(
     fromStatuses: string[],
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
+    options: { retainIssueOwnership?: boolean } = {},
   ) {
     // fromStatuses can name a terminal status as its own source (for example,
     // an idempotent "still failed" patch), so the write below is not always a
@@ -13022,6 +13019,7 @@ export function heartbeatService(
             status,
             patch,
             fromStatuses,
+            retainIssueOwnership: options.retainIssueOwnership,
           })
         : await db
             .update(heartbeatRuns)
@@ -20444,6 +20442,7 @@ export function heartbeatService(
     let runScratch: HeartbeatRunScratch | null = null;
     let githubLauncherLocation:
       Parameters<typeof cleanupGitHubOperationLaunchers>[0] | null = null;
+    let deferredStopReview: typeof heartbeatRuns.$inferSelect | undefined;
     let nativeSessionResumeScheduled = false;
     let nativeOwnershipHeld = false;
     let nativeInstructionReservation: Awaited<ReturnType<typeof reserveWarmNativeInstructionDirectory>> = null;
@@ -24927,7 +24926,7 @@ export function heartbeatService(
               await dispatchResolvedInteractionContinuationWithAtomicGate(
                 (markDispatchStarted) => {
                   legacyAdapterEntered = true;
-                  return adapter.execute({
+                  const result = adapter.execute({
                     getFreshSessionHandoff,
                     runId: run.id,
                     agent,
@@ -25003,6 +25002,12 @@ export function heartbeatService(
                     },
                     authToken: authToken ?? undefined,
                   });
+                  const settled = result.then(() => {});
+                  // Keep the rejection visible to Stop without leaving a second
+                  // unhandled promise when no Stop observes this invocation.
+                  void settled.catch(() => {});
+                  legacyAdapterSettlements.set(executionControl.controller.signal, settled);
+                  return result;
                 },
               );
             if (!guardedDispatch.dispatched) return;
@@ -25337,10 +25342,13 @@ export function heartbeatService(
           processRunCancellationSettlements.get(run.id) ??
           failedProcessRunCancellations.get(run.id);
         await processCancellation?.settled;
+        const failedRegisteredStop = processCancellation?.failed && processCancellation.completed;
         let outcome: RunSessionOutcome;
         const latestRun = await getRun(run.id);
         if (isHeartbeatRunTerminalStatus(latestRun?.status)) {
           outcome = latestRun.status;
+        } else if (failedRegisteredStop) {
+          outcome = "failed";
         } else if (executionControl.controller.signal.aborted) {
           outcome = "cancelled";
         } else if (adapterResult.nativeFinalization) {
@@ -25511,6 +25519,10 @@ export function heartbeatService(
                   ? parseObject(latestRun?.resultJson)
                   : {}),
                 ...parseObject(adapterResult.resultJson),
+                ...(failedRegisteredStop ? {
+                  cancellation: latestRun?.resultJson?.cancellation,
+                  executionCancellation: latestRun?.resultJson?.executionCancellation,
+                } : {}),
                 ...(adapterResult.executionRecovery
                   ? { executionRecovery: adapterResult.executionRecovery }
                   : {}),
@@ -25839,9 +25851,16 @@ export function heartbeatService(
                 .resumeSessionGoalHeartbeat === true,
           });
           if (!conversationSettled) {
-            await handleIssueReviewPathDisposition(livenessRun);
+            const registeredLocalStop = localProcessStopStates.get(executionControl.controller.signal)?.acknowledged;
+            if (registeredLocalStop) {
+              // A stalled review can enqueue recovery. Run that policy only
+              // after the exact Stop's executor gives up its cleanup lease.
+              deferredStopReview = livenessRun;
+            } else {
+              await handleIssueReviewPathDisposition(livenessRun);
+            }
             if (livenessRun.runtimeMode !== "native") {
-              await recovery.reconcileLegacyContinuation(livenessRun.id);
+              if (!registeredLocalStop) await recovery.reconcileLegacyContinuation(livenessRun.id);
             } else {
               await handleRunLivenessContinuation(livenessRun);
               await handleSuccessfulRunHandoff(
@@ -26157,12 +26176,14 @@ export function heartbeatService(
           );
         });
 
-        const stoppedDuringFailure = executionControl.controller.signal.aborted;
-        const stopSnapshot = stoppedDuringFailure ? await getRun(run.id) : null;
+        const failedStop = failedProcessRunCancellations.get(run.id);
+        const failedRegisteredStop = failedStop?.failed && failedStop.completed;
+        const stoppedDuringFailure = executionControl.controller.signal.aborted && !failedRegisteredStop;
+        const stopSnapshot = stoppedDuringFailure || failedRegisteredStop ? await getRun(run.id) : null;
         const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
         const failedRunWrite = await setRunStatusIfRunning(run.id, failureOutcome, {
           error: message,
-          errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
+          errorCode: (stoppedDuringFailure ? stopSnapshot?.errorCode : null) ?? failureErrorCode,
           finishedAt: new Date(),
           resultJson: mergeRunStopMetadataForAgent(agent, failureOutcome, {
             errorCode: failureErrorCode,
@@ -26752,7 +26773,22 @@ export function heartbeatService(
       }
       // Terminalization precedes lease and adapter cleanup. Only now is the
       // owner gone; retry pending input for ordinary completions as well as Stop.
+      if (deferredStopReview) {
+        await handleIssueReviewPathDisposition(deferredStopReview).catch(err => {
+          logger.error({ err, runId: run.id }, "failed to handle legacy Stop review after executor cleanup");
+        });
+      }
       if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
+        if (
+          localProcessStopStates.get(executionControl.controller.signal)?.acknowledged &&
+          !processRunCancellationSettlements.has(run.id)
+        ) {
+          // Stop gave up waiting, but this executor finally settled. Release
+          // its issue lock through ordinary admission without replaying work.
+          await releaseIssueExecutionAndPromote(latestRun, { suppressImmediateRecovery: true }).catch(err => {
+            logger.error({ err, runId: run.id }, "failed to release legacy Stop after executor cleanup");
+          });
+        }
         const [pending] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
           eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -26788,6 +26824,11 @@ export function heartbeatService(
     run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
     options: { suppressImmediateRecovery?: boolean } = {},
   ) {
+    const control = adapterExecutionControls.get(run.id);
+    if (control && localProcessStopStates.get(control.controller.signal)?.acknowledged) {
+      // A verified process is gone, but its executor still owns cleanup.
+      return;
+    }
     try {
       const source = await getRun(run.id);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
@@ -29466,6 +29507,13 @@ export function heartbeatService(
   ) {
     let run = await getRun(runId);
     if (!run) throw notFound("Heartbeat run not found");
+    const joinProcessStop = async (pending: ProcessCancellationSettlement) => {
+      await (pending.completed ?? pending.settled);
+      if (pending.failed) throw pending.error;
+      return getRun(runId);
+    };
+    const existingStop = processRunCancellationSettlements.get(run.id);
+    if (existingStop) return joinProcessStop(existingStop);
     const pendingNativeRetry =
       run.runtimeMode === "native" && run.status === "failed"
         ? await db
@@ -29485,8 +29533,15 @@ export function heartbeatService(
       !CANCELLABLE_HEARTBEAT_RUN_STATUSES.includes(
         run.status as (typeof CANCELLABLE_HEARTBEAT_RUN_STATUSES)[number],
       )
-    )
+    ) {
+      // A previous Stop can time out waiting for post-write cleanup. Preserve
+      // the same cleanup barrier on a retry while that exact owner is live.
+      const active = adapterExecutionControls.get(run.id);
+      if (active && localProcessStopStates.get(active.controller.signal)?.acknowledged) {
+        await waitForAdapterStop(active.settled);
+      }
       return run;
+    }
     const agent = await getAgent(run.agentId);
     const errorCode = options.errorCode ?? "cancelled";
     const cancellation = requestedRunCancellation(options.resultJson ?? {}, reason);
@@ -29494,18 +29549,20 @@ export function heartbeatService(
     const pendingProcessCancellation = processRunCancellationSettlements.get(
       run.id,
     );
-    if (pendingProcessCancellation) {
-      await pendingProcessCancellation.settled;
-      if (pendingProcessCancellation.failed)
-        throw pendingProcessCancellation.error;
-      return getRun(run.id);
-    }
-    const running = runningProcesses.get(run.id);
+    if (pendingProcessCancellation) return joinProcessStop(pendingProcessCancellation);
+    let running = runningProcesses.get(run.id);
     const stopOwnership =
       run.runtimeMode !== "native"
         ? captureAdapterStopOwnership(run.id)
         : undefined;
     const control = stopOwnership?.control;
+    const signal = control?.controller.signal;
+    const localStopState = signal && localProcessStopStates.get(signal);
+    const registeredAdapterSettlement =
+      signal && localStopState &&
+      (localStopState.phase !== "dispatch_started" || (running && localStopState.owner === running))
+        ? legacyAdapterSettlements.get(signal)
+        : undefined;
     // Capture the existing adapter owner before waiting on the run lock. Then
     // atomically fence preparation and refresh the selected runtime, so Stop
     // cannot miss a native handoff that won after its first read.
@@ -29544,18 +29601,29 @@ export function heartbeatService(
         }
       : options.resultJson), cancellation };
 
+    let finishRegisteredStop: (() => void) | undefined;
+    let processCancellationSettlement: ProcessCancellationSettlement | undefined;
+    const releaseRegisteredStop = () => {
+      if (!finishRegisteredStop) return;
+      if (processRunCancellationSettlements.get(run.id) === processCancellationSettlement) {
+        processRunCancellationSettlements.delete(run.id);
+      }
+      finishRegisteredStop();
+      finishRegisteredStop = undefined;
+    };
     try {
       let releaseProcessCancellation: (() => void) | undefined;
-      const processCancellationSettlement =
+      processCancellationSettlement =
         run.runtimeMode !== "native" &&
-        !control &&
-        running
+        (registeredAdapterSettlement || (!control && running))
           ? {
               settled: new Promise<void>((resolve) => {
                 releaseProcessCancellation = resolve;
               }),
+              completed: registeredAdapterSettlement
+                ? new Promise<void>((resolve) => { finishRegisteredStop = resolve; })
+                : undefined,
               failed: false,
-              error: undefined as unknown,
             }
           : undefined;
       if (processCancellationSettlement) {
@@ -29565,10 +29633,13 @@ export function heartbeatService(
           processCancellationSettlement,
         );
       }
+      const unverifiedStop = () => conflict(
+        "Execution ended, but provider termination could not be verified. Inspect the stopped run before continuing.",
+      );
       const cancellation = await (async () => {
         try {
           if (control) {
-            await db
+            const [requested] = await db
               .update(heartbeatRuns)
               .set({
                 error: reason,
@@ -29576,7 +29647,7 @@ export function heartbeatService(
                 resultJson: {
                   ...parseObject(run.resultJson),
                   ...resultJson,
-                  ...(!running
+                  ...(registeredAdapterSettlement || !running
                     ? {
                         executionCancellation: {
                           state: "requested",
@@ -29592,8 +29663,28 @@ export function heartbeatService(
                   eq(heartbeatRuns.id, run.id),
                   eq(heartbeatRuns.status, "running"),
                 ),
-              );
-            control.controller.abort(new Error(reason));
+              )
+              .returning({ id: heartbeatRuns.id });
+            if (registeredAdapterSettlement && localStopState) {
+              if (!requested) throw unverifiedStop();
+              if (localStopState.phase !== "dispatch_started") {
+                // The adapter checks this signal before asking the shared
+                // child launcher to dispatch and reports positive evidence.
+                control.controller.abort(new Error(reason));
+              } else {
+                // The adapter may have reached spawn while intent committed.
+                // Rebind only to its exact still-published process.
+                running = runningProcesses.get(run.id);
+                if (!running || localStopState.owner !== running) {
+                  // The launcher may still be resolving its target. Request
+                  // cleanup, but its missing proof cannot acknowledge Stop.
+                  control.controller.abort(new Error(reason));
+                  throw unverifiedStop();
+                }
+              }
+            } else {
+              control.controller.abort(new Error(reason));
+            }
           }
           let terminationSettled = false;
           try {
@@ -29626,7 +29717,19 @@ export function heartbeatService(
             }
           }
 
-          if (control) {
+          let stoppedBeforeDispatch = false;
+          if (registeredAdapterSettlement && localStopState) {
+            // The process supervisor owns termination. The adapter can settle
+            // independently of the executor, which is waiting for our write.
+            await waitForAdapterStop(registeredAdapterSettlement, undefined, {
+              runId: run.id,
+              adapterType: agent?.adapterType,
+              runtimeMode: run.runtimeMode,
+              abortRequested: signal?.aborted ?? false,
+            });
+            stoppedBeforeDispatch = localStopState.phase === "stopped_before_dispatch";
+            if (!running && !stoppedBeforeDispatch) throw unverifiedStop();
+          } else if (control) {
             await waitForAdapterStop(control.settled, undefined, {
               runId: run.id,
               adapterType: agent?.adapterType,
@@ -29639,9 +29742,7 @@ export function heartbeatService(
                 parseObject(stopped.resultJson?.executionCancellation).state !==
                 "acknowledged"
               ) {
-                throw conflict(
-                  "Execution ended, but provider termination could not be verified. Inspect the stopped run before continuing.",
-                );
+                throw unverifiedStop();
               }
               // The owned adapter already finalized this run and its lifecycle.
               // Do not replay the process cancellation side effects below.
@@ -29656,7 +29757,7 @@ export function heartbeatService(
                   parseObject(current?.resultJson),
                 )
               : {};
-          return await setRunStatusFromLive(
+          const stopWrite = await setRunStatusFromLive(
             run.id,
             "cancelled",
             pendingNativeRetry
@@ -29675,15 +29776,19 @@ export function heartbeatService(
                       // A scheduler placeholder has no process to acknowledge.
                       // Preserve its normal release policy instead of treating
                       // it as an operator stop of provider work.
-                      ...(processCancellationSettlement && agent && running && (
+                      ...(processCancellationSettlement && agent && (stoppedBeforeDispatch || (running && (
                         (Number.isInteger(running.child.pid) && (running.child.pid ?? 0) > 0) ||
                         (Number.isInteger(running.processGroupId) && (running.processGroupId ?? 0) > 0)
-                      )
+                      )))
                         ? mergeRunStopMetadataForAgent(agent, "cancelled", {
                             resultJson: {
                               ...resultJson,
                               executionCancellation: { state: "acknowledged", acknowledgedAt: finishedAt.toISOString() },
+                              ...(stoppedBeforeDispatch
+                                ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
+                                : {}),
                             },
+                            conversationContinuationEligible: !stoppedBeforeDispatch,
                             errorCode, errorMessage: reason,
                           })
                         : {}),
@@ -29704,7 +29809,17 @@ export function heartbeatService(
                   }
                 : {}),
             },
+            undefined,
+            { retainIssueOwnership: Boolean(registeredAdapterSettlement) },
           );
+          if (
+            registeredAdapterSettlement && localStopState &&
+            stopWrite.run?.status === "cancelled" &&
+            parseObject(stopWrite.run.resultJson?.executionCancellation).state === "acknowledged"
+          ) {
+            localStopState.acknowledged = true;
+          }
+          return stopWrite;
         } catch (error) {
           if (processCancellationSettlement) {
             processCancellationSettlement.failed = true;
@@ -29720,6 +29835,7 @@ export function heartbeatService(
         } finally {
           if (processCancellationSettlement) {
             if (
+              !registeredAdapterSettlement &&
               processRunCancellationSettlements.get(run.id) ===
               processCancellationSettlement
             ) {
@@ -29733,6 +29849,20 @@ export function heartbeatService(
         }
       })();
       const cancelled = cancellation.run;
+      if (registeredAdapterSettlement && control) {
+        // The terminal write releases the executor barrier. Do not acknowledge
+        // Stop to callers or promote queued work before lease cleanup.
+        await waitForAdapterStop(control.settled, undefined, {
+          runId: run.id,
+          adapterType: agent?.adapterType,
+          runtimeMode: run.runtimeMode,
+          abortRequested: control.controller.signal.aborted,
+        });
+        if (!localStopState?.acknowledged) throw unverifiedStop();
+        // Duplicate Stops share the proof and cleanup result. Release them
+        // before taking scheduler locks that a duplicate caller may hold.
+        releaseRegisteredStop();
+      }
 
       if (cancellation.updated && cancelled) {
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
@@ -29755,7 +29885,14 @@ export function heartbeatService(
         await startNextQueuedRunForAgent(run.agentId);
       }
       return cancelled;
+    } catch (error) {
+      if (finishRegisteredStop && processCancellationSettlement) {
+        processCancellationSettlement.failed = true;
+        processCancellationSettlement.error = error;
+      }
+      throw error;
     } finally {
+      releaseRegisteredStop();
       stopOwnership?.release();
     }
   }

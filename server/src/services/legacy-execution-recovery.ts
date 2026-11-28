@@ -53,13 +53,15 @@ export function legacyExecutionNeedsReconciliation(
   );
 }
 
-/** Persist the failed legacy run, owned lock release and operator decision together. */
+/** Persist the failed legacy run and operator decision together. An exact
+ * registered Stop can retain its issue ownership for post-cleanup release. */
 export async function terminalizeLegacyExecution(input: {
   db: Db;
   run: Run;
   status: string;
   patch?: Partial<typeof heartbeatRuns.$inferInsert>;
   fromStatuses?: string[];
+  retainIssueOwnership?: boolean;
 }) {
   const { db, run, status, patch } = input;
   const issueId =
@@ -97,7 +99,7 @@ export async function terminalizeLegacyExecution(input: {
       )
       .returning();
     if (!updated) return null;
-    if (task?.executionRunId === run.id)
+    if (!input.retainIssueOwnership && task?.executionRunId === run.id)
       await tx
         .update(issues)
         .set({
@@ -106,7 +108,7 @@ export async function terminalizeLegacyExecution(input: {
           executionLockedAt: null,
         })
         .where(eq(issues.id, task.id));
-    if (task?.checkoutRunId === run.id)
+    if (!input.retainIssueOwnership && task?.checkoutRunId === run.id)
       await tx
         .update(issues)
         .set({ checkoutRunId: null })
