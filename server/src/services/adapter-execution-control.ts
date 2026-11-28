@@ -15,6 +15,14 @@ export const adapterExecutionControls = new Map<
   ReturnType<typeof createAdapterExecutionControl>
 >();
 
+// Only the local process adapter publishes spawn evidence. An adapter's
+// helper PID or the absence of a PID cannot prove that provider work stopped.
+export interface LocalProcessStopState {
+  phase: "preparing" | "dispatch_started" | "stopped_before_dispatch";
+  owner?: object;
+}
+export const localProcessStopStates = new WeakMap<AbortSignal, LocalProcessStopState>();
+
 // A Stop with no opted-in adapter may still be awaiting its terminal write.
 // Readiness must not pass that write using an earlier "running" snapshot.
 // These are in-process ordering barriers, never cancellation acknowledgments.

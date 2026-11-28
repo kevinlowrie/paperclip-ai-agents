@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { issueService } from "../services/issues.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "../services/adapter-execution-control.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
@@ -7267,6 +7268,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const heartbeat = heartbeatService(db);
     await heartbeat.resumeQueuedRuns();
     expect(await waitForValue(async () => runningProcesses.get(runId))).toBeTruthy();
+    expect(adapterExecutionControls.has(runId)).toBe(true);
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: "responsible-user", body: "continue" }).returning();
     const [wake] = await db.insert(agentWakeupRequests).values({
       companyId, agentId, source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
@@ -7781,32 +7783,50 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     );
   });
 
-  it.each(([
-    { mode: "signal", graceful: false, failure: null },
-    { mode: "graceful exit", graceful: true, failure: null },
-    { mode: "adapter exception", graceful: false, failure: null },
-    { mode: "termination error", graceful: false, failure: "termination" },
-    { mode: "cancellation write error", graceful: false, failure: "write" },
+  it.each([
+    ...([
+      { mode: "signal", graceful: false, failure: null },
+      { mode: "graceful exit", graceful: true, failure: null },
+      { mode: "adapter exception", graceful: false, failure: null },
+      { mode: "termination error", graceful: false, failure: "termination" },
+      { mode: "cancellation write error", graceful: false, failure: "write" },
+      {
+        mode: "graceful termination error",
+        graceful: true,
+        failure: "termination",
+      },
+      {
+        mode: "graceful cancellation write error",
+        graceful: true,
+        failure: "write",
+      },
+      {
+        mode: "late graceful cancellation write error",
+        graceful: true,
+        failure: "write",
+      },
+    ] as const).flatMap((scenario) =>
+      (["process", "codex_local"] as const).map((adapterType) => ({
+        ...scenario, adapterType, registered: false,
+      })),
+    ),
     {
-      mode: "graceful termination error",
+      adapterType: "process" as const,
+      mode: "registered graceful exit",
       graceful: true,
-      failure: "termination",
+      failure: null,
+      registered: true,
     },
     {
-      mode: "graceful cancellation write error",
+      adapterType: "process" as const,
+      mode: "registered graceful termination error",
       graceful: true,
-      failure: "write",
+      failure: "termination" as const,
+      registered: true,
     },
-    {
-      mode: "late graceful cancellation write error",
-      graceful: true,
-      failure: "write",
-    },
-  ] as const).flatMap((scenario) =>
-    (["process", "codex_local"] as const).map((adapterType) => ({ ...scenario, adapterType })),
-  ))(
+  ])(
     "settles an owned $adapterType Stop before classifying its $mode",
-    async ({ mode, graceful, failure, adapterType }) => {
+    async ({ mode, graceful, failure, adapterType, registered }) => {
       const stopSignal = adapterType === "codex_local" ? "SIGINT" : "SIGTERM";
       const actualProcess = await vi.importActual<
         typeof import("../adapters/process/execute.js")
@@ -7818,27 +7838,25 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       const terminationRelease = new Promise<void>((resolve) => {
         releaseTermination = resolve;
       });
-      let reportTerminated!: () => void;
-      const terminated = new Promise<void>((resolve) => {
-        reportTerminated = resolve;
-      });
+      let supervisorEntered = false;
+      const allowTermination = Promise.withResolvers<void>();
+      let childTerminated = false;
       let releaseResult!: () => void;
       const resultRelease = new Promise<void>((resolve) => {
         releaseResult = resolve;
       });
       let observedResult:
         Awaited<ReturnType<typeof actualProcess.execute>> | undefined;
-      let reportReady!: () => void;
-      const ready = new Promise<void>((resolve) => {
-        reportReady = resolve;
-      });
+      let childReady = false;
       mockAdapterExecute.mockImplementationOnce((async (input: unknown) => {
         const context = input as Parameters<typeof actualProcess.execute>[0];
         observedResult = await actualProcess.execute({
           ...context,
+          // Legacy children are stopped by the fallback supervisor alone.
+          ...(!registered && { onCancellationReady: undefined, signal: undefined }),
           onLog: async (stream, text) => {
             await context.onLog(stream, text);
-            if (text.includes("stop ready")) reportReady();
+            if (text.includes("stop ready")) childReady = true;
           },
         });
         if (mode === "adapter exception")
@@ -7850,13 +7868,15 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         return observedResult;
       }) as typeof mockAdapterExecute);
       mockTerminateLocalService.mockImplementationOnce(async (...args) => {
+        supervisorEntered = true;
+        if (registered) await allowTermination.promise;
         await actualSupervisor.terminateLocalService(...args);
-        reportTerminated();
+        childTerminated = true;
         await terminationRelease;
         if (failure === "termination")
           throw new Error("owned termination unconfirmed");
       });
-      const { runId, agentId } = await seedRunFixture({
+      const { runId, agentId, companyId } = await seedRunFixture({
         adapterType,
         agentStatus: "idle",
         runStatus: "queued",
@@ -7881,20 +7901,39 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         runningProcesses.get(runId),
       );
       expect(running?.child.pid).toBeTruthy();
-      await ready;
+      childProcesses.add(running!.child);
+      expect(await waitForValue(async () => childReady)).toBe(true);
+      expect(adapterExecutionControls.has(runId)).toBe(registered);
+      const authorizeRunWrite = () => db.transaction((tx) =>
+        assertAgentRunWriteAllowed(tx, companyId, { agentId, runId }),
+      );
+      if (registered) await expect(authorizeRunWrite()).resolves.toBeUndefined();
+      let firstSettled = false;
       const cancellation = heartbeat
         .cancelRun(runId, "Stopped by test operator")
         .then(
           (run) => ({ run, error: null as Error | null }),
           (error: Error) => ({ run: null, error }),
-        );
+        ).finally(() => { firstSettled = true; });
       let duplicate: typeof cancellation | undefined;
       let duplicateSettled = false;
       let writeSpy: ReturnType<typeof vi.spyOn> | undefined;
       let first!: Awaited<typeof cancellation>;
       let second: Awaited<typeof cancellation> | undefined;
       try {
-        await terminated;
+        if (registered) {
+          expect(await waitForValue(async () => supervisorEntered)).toBe(true);
+          expect(await heartbeat.getRun(runId)).toMatchObject({
+            status: "running",
+            resultJson: { executionCancellation: { state: "requested" } },
+          });
+          await expect(authorizeRunWrite()).rejects.toMatchObject({
+            status: 403,
+            details: { code: "agent_run_cancelled" },
+          });
+          allowTermination.resolve();
+        }
+        expect(await waitForValue(async () => childTerminated)).toBe(true);
         expect(await waitForValue(async () => observedResult)).toMatchObject(
           graceful
             ? { exitCode: 0, signal: null }
@@ -7919,6 +7958,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         // Its signal cannot be classified as successful task completion.
         await new Promise((resolve) => setTimeout(resolve, 150));
         expect((await heartbeat.getRun(runId))?.status).toBe("running");
+        expect(firstSettled).toBe(false);
         expect(duplicateSettled).toBe(false);
         if (failure === "write") {
           const error = new Error("owned cancellation write unavailable");
@@ -7927,10 +7967,18 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
             : vi.spyOn(db, "transaction").mockRejectedValueOnce(error);
         }
       } finally {
+        allowTermination.resolve();
         releaseTermination();
-        [first, second] = await Promise.all([cancellation, duplicate]);
-        writeSpy?.mockRestore();
-        releaseResult();
+        try {
+          await vi.waitFor(() => {
+            expect(firstSettled).toBe(true);
+            if (duplicate) expect(duplicateSettled).toBe(true);
+          }, { timeout: 3_000 });
+          [first, second] = await Promise.all([cancellation, duplicate]);
+        } finally {
+          writeSpy?.mockRestore();
+          releaseResult();
+        }
       }
       if (failure) {
         expect(first.error?.message).toContain(
@@ -7939,9 +7987,13 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
             : "termination unconfirmed",
         );
         expect(second?.error).toBe(first.error);
-        expect((await waitForRunToSettle(heartbeat, runId))?.status).toBe(
-          "failed",
-        );
+        const settled = await waitForRunToSettle(heartbeat, runId);
+        expect(settled?.status).toBe("failed");
+        if (registered) {
+          expect(settled?.resultJson).not.toMatchObject({
+            executionCancellation: { state: "acknowledged" },
+          });
+        }
         // The failed owner did not leave an unresolved barrier behind.
         expect((await heartbeat.cancelRun(runId))?.status).toBe("failed");
       } else {
@@ -7949,6 +8001,13 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         expect(second?.error).toBeNull();
         expect(first.run?.status).toBe("cancelled");
         expect(second?.run?.status).toBe("cancelled");
+        if (registered) {
+          for (const stopped of [first.run, second?.run]) {
+            expect(stopped?.resultJson).toMatchObject({
+              executionCancellation: { state: "acknowledged" },
+            });
+          }
+        }
       }
       expect(mockTerminateLocalService).toHaveBeenCalledTimes(1);
       expect(
@@ -7964,6 +8023,77 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       ).toEqual([]);
     },
   );
+
+  it("stops a registered local process before spawn without dispatching work", async () => {
+    const actualProcess = await vi.importActual<
+      typeof import("../adapters/process/execute.js")
+    >("../adapters/process/execute.js");
+    const beforeSpawn = Promise.withResolvers<void>();
+    let reachedSpawnGate = false;
+    let signal: AbortSignal | undefined;
+    let adapterResult: Awaited<ReturnType<typeof actualProcess.execute>> | undefined;
+    const dispatch = vi.fn();
+    const spawnChild = vi.fn();
+    mockAdapterExecute.mockImplementationOnce((async (input: unknown) => {
+      const context = input as Parameters<typeof actualProcess.execute>[0];
+      signal = context.signal;
+      adapterResult = await actualProcess.execute({
+        ...context,
+        onMeta: async (metadata) => {
+          await context.onMeta?.(metadata);
+          reachedSpawnGate = true;
+          await beforeSpawn.promise;
+        },
+        onDispatch: () => {
+          dispatch();
+          context.onDispatch?.();
+        },
+        onSpawn: async (metadata) => {
+          spawnChild();
+          await context.onSpawn?.(metadata);
+        },
+      });
+      return adapterResult;
+    }) as typeof mockAdapterExecute);
+    const { runId, agentId } = await seedRunFixture({
+      adapterType: "process", agentStatus: "idle", runStatus: "queued", includeIssue: false,
+    });
+    await db.update(agents).set({
+      adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+    }).where(eq(agents.id, agentId));
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    let cancellation: ReturnType<typeof heartbeat.cancelRun> | undefined;
+    try {
+      expect(await waitForValue(async () => reachedSpawnGate)).toBe(true);
+      expect(adapterExecutionControls.has(runId)).toBe(true);
+      expect(runningProcesses.has(runId)).toBe(false);
+      cancellation = heartbeat.cancelRun(runId, "Stopped before spawn");
+      void cancellation.catch(() => undefined);
+      await vi.waitFor(async () => {
+        expect(await heartbeat.getRun(runId)).toMatchObject({
+          status: "running",
+          resultJson: { executionCancellation: { state: "requested" } },
+        });
+        expect(signal?.aborted).toBe(true);
+      }, { timeout: 3_000 });
+      beforeSpawn.resolve();
+      expect(await cancellation).toMatchObject({
+        status: "cancelled",
+        resultJson: { executionCancellation: { state: "acknowledged" } },
+      });
+      expect(adapterResult).toMatchObject({
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(spawnChild).not.toHaveBeenCalled();
+      expect(mockTerminateLocalService).not.toHaveBeenCalled();
+    } finally {
+      beforeSpawn.resolve();
+      await cancellation?.catch(() => undefined);
+      await heartbeat.waitForRunExecutionDrain(runId);
+    }
+  });
 
   it.each([
     {
@@ -8031,6 +8161,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       const context = input as Parameters<typeof actualProcess.execute>[0];
       return actualProcess.execute({
         ...context,
+        onCancellationReady: undefined,
+        signal: undefined,
         onLog: async (stream, text) => {
           await context.onLog(stream, text);
           if (text.includes("retry stop ready")) reportReady();
@@ -8061,6 +8193,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     await ready;
     const owned = runningProcesses.get(runId);
     expect(owned?.child.pid).toBeTruthy();
+    expect(adapterExecutionControls.has(runId)).toBe(false);
     mockTerminateLocalService.mockRejectedValueOnce(
       new Error("first Stop did not terminate"),
     );
