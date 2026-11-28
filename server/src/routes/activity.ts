@@ -352,10 +352,10 @@ export function activityRoutes(db: Db) {
     res.json(result);
   });
 
-  router.get("/issues/:id/runs/:runId/final-response", async (req, res) => {
+  router.get("/issues/:issueId/runs/:runId/final-response", async (req, res) => {
     res.set("Cache-Control", "no-store");
     assertAuthenticated(req);
-    const rawId = req.params.id as string;
+    const rawId = req.params.issueId as string;
     const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
     if (!issue) return;
     // Hide inaccessible issue existence rather than revealing a separate denial.
