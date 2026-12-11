@@ -1328,6 +1328,88 @@ it.each(["committed", "rejected"] as const)(
   },
 );
 
+it("leaves a queued warm attach result pending until its failed event commits on replay", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-attach-event-replay-"));
+  let release!: () => void;
+  const held = new Promise<void>((resolveHeld) => { release = resolveHeld; });
+  const onCommittedEvent = vi.fn(async () => undefined).mockImplementationOnce(async () => {
+    await held;
+    throw new Error("fixture lost the event commit acknowledgement");
+  });
+  const core = new DurablePrpControlPlane({
+    stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent,
+  });
+  let frames = 0;
+  const attach = core.attachWireConnection.bind(core);
+  const wireSpy = vi.spyOn(core, "attachWireConnection").mockImplementation((wire) => attach({
+    onJson: (listener) => wire.onJson((value) => { frames += 1; listener(value); }),
+    onClose: wire.onClose.bind(wire),
+    close: wire.close.bind(wire),
+    sendJson: wire.sendJson.bind(wire),
+  }));
+  let client: AuthenticatedClient | null = null;
+  let replay: AuthenticatedClient | null = null;
+  try {
+    await core.start();
+    client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const command = core.queueCommand("run.attach", {
+      paperclipNextAuthority: {
+        identity: { ...identity, runId: "00000000-0000-4000-8000-000000000002" },
+        connection: { mode: "connect", connectUrl: core.connectUrl },
+      },
+    }, "command-attach-after-event", true);
+    await expect(receiveSecure(client)).resolves.toMatchObject({ kind: "command" });
+    const event = semanticInputEvent();
+    event.payload = {
+      ...(event.payload as Record<string, unknown>),
+      eventType: "item.delta",
+      priority: 2,
+      payload: { delta: "before attach" },
+    };
+    const result = {
+      protocol: "paperclip.runner", version: 1, kind: "command_result",
+      payload: {
+        commandId: command.commandId, commandType: command.type,
+        controllerSeq: command.controllerSeq, status: "completed", result: { attached: true },
+      },
+    };
+    const before = frames;
+    sendSecure(client, event);
+    sendSecure(client, result);
+    await vi.waitFor(() => {
+      expect(frames).toBe(before + 2);
+      expect(onCommittedEvent).toHaveBeenCalledOnce();
+    });
+    await core.stop();
+    release();
+    await core.drainPendingConnectionProcessing();
+    expect(core.store.state.ackedSourceSeq).toBe(0);
+    expect(core.store.state.warmTransition).toBeUndefined();
+    expect(core.getCommand(command.commandId)?.status).toBe("pending");
+
+    await core.start();
+    replay = (await authenticate(core, client.leaseToken!))!;
+    sendSecure(replay, event);
+    await expect(receiveSecure(replay)).resolves.toMatchObject({ kind: "ack" });
+    sendSecure(replay, result);
+    await expect(receiveSecure(replay)).resolves.toMatchObject({
+      kind: "command_result_ack",
+      payload: { warmTransition: { oldAckedSourceSeq: 1 } },
+    });
+    expect(core.store.state.ackedSourceSeq).toBe(1);
+    expect(core.store.state.committedEvents).toMatchObject([{ logicalEffectCount: 1 }]);
+    expect(core.getCommand(command.commandId)?.status).toBe("completed");
+  } finally {
+    release();
+    client?.socket.destroy();
+    replay?.socket.destroy();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    wireSpy.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it.each([false, true])(
   "joins held authentication processing after stop without consuming its revoked admission (reopened ingress: %s)",
   async (reopenedIngress) => {

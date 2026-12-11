@@ -5,6 +5,7 @@ import {
   adapterExecutionTargetFromRemoteExecution,
   parseAdapterExecutionTarget,
 } from "@paperclipai/adapter-utils/execution-target";
+import { localProcessStopStates, type LocalProcessStopState } from "../../services/adapter-execution-control.js";
 import { signalRunningProcess } from "@paperclipai/adapter-utils/server-utils";
 import {
   asString,
@@ -83,6 +84,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   let stopTimer: ReturnType<typeof setTimeout> | undefined;
   let spawnBookkeepingFailed = false;
   let spawnForwarding: Promise<void> | undefined;
+  const stopState: LocalProcessStopState = { phase: "preparing" };
+  if (ctx.signal) localProcessStopStates.set(ctx.signal, stopState);
+  const refuseStoppedDispatch = () => {
+    stopState.phase = "stopped_before_dispatch";
+    return bootstrapRefusal("process_cancelled", "Process cancelled before dispatch.");
+  };
   let localOwnership: ReturnType<typeof runningProcesses.get>;
   const stopOwnedLocalProcess = () => {
     const owned = localOwnership;
@@ -102,7 +109,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   try {
     await ctx.onCancellationReady?.();
     if (ctx.signal?.aborted) {
-      return bootstrapRefusal("process_cancelled", "Process cancelled before dispatch.");
+      return refuseStoppedDispatch();
     }
     const envConfig = parseObject(config.env);
     const env: Record<string, string> = {
@@ -126,8 +133,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     });
     await onMeta?.({ adapterType: "process", command: resolvedCommand, cwd, commandArgs: args, env: loggedEnv });
     if (ctx.signal?.aborted) {
-      return bootstrapRefusal("process_cancelled", "Process cancelled before dispatch.");
+      return refuseStoppedDispatch();
     }
+    stopState.phase = "dispatch_started";
     const proc = await runChildProcess(runId, command, args, {
       cwd, env, timeoutSec, graceSec, onLog,
       onSpawn: meta => {
@@ -136,7 +144,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           // onSpawn. Never signal another invocation merely sharing a runId.
           await Promise.resolve();
           const published = runningProcesses.get(runId);
-          if (published?.child.pid === meta.pid) localOwnership = published;
+          if (published?.child.pid === meta.pid) {
+            localOwnership = published;
+            stopState.owner = published;
+          }
           if (ctx.signal?.aborted) stopOwnedLocalProcess();
           try {
             ctx.onDispatch?.();

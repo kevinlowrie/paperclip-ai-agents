@@ -10,6 +10,6 @@ permissions:
 
 jobs:
   ci:
-    # Master requires CODEOWNERS review for .github/**, including this workflow.
-    # The AWS runner group permits pr-trusted.yml@refs/heads/master.
-    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
+    # Keep the workflow and its companion scripts on the same revision.
+    # The fork uses GitHub-hosted runners; the upstream AWS route is unchanged.
+    uses: ./.github/workflows/pr-trusted.yml
