@@ -23,12 +23,14 @@ export function summarySlotSessionTaskKey(input: {
   return `summary-slot:${input.companyId}:${input.scopeKind}:${input.scopeId ?? "company"}:${input.slotKey}`;
 }
 
-export function summarySlotRoutes(db: Db) {
+type SummarySlotRouteOptions = Required<Pick<NonNullable<Parameters<typeof heartbeatService>[1]>, "pluginWorkerManager">>;
+
+export function summarySlotRoutes(db: Db, options: SummarySlotRouteOptions) {
   const router = Router();
   const access = accessService(db);
   const settings = instanceSettingsService(db);
   const svc = summarySlotService(db);
-  const heartbeat = heartbeatService(db);
+  const heartbeat = heartbeatService(db, { pluginWorkerManager: options.pluginWorkerManager });
 
   async function assertSummariesEnabled() {
     const experimental = await settings.getExperimental();

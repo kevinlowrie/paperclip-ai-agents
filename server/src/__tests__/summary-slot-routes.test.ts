@@ -27,6 +27,8 @@ const mockSummarySlotService = vi.hoisted(() => ({
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
 const mockHeartbeatWakeup = vi.hoisted(() => vi.fn());
+const mockHeartbeatService = vi.hoisted(() => vi.fn());
+const pluginWorkerManager = { sentinel: "app-worker-manager" };
 
 function slot(overrides: Record<string, unknown> = {}) {
   return {
@@ -62,7 +64,7 @@ function generatingIssue(overrides: Record<string, unknown> = {}) {
 function registerModuleMocks() {
   vi.doMock("../services/index.js", () => ({
     accessService: () => mockAccessService,
-    heartbeatService: () => ({ wakeup: mockHeartbeatWakeup }),
+    heartbeatService: mockHeartbeatService,
     instanceSettingsService: () => mockInstanceSettingsService,
     logActivity: mockLogActivity,
   }));
@@ -82,7 +84,7 @@ async function createApp(actor: Record<string, unknown>) {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api", summarySlotRoutes({} as any));
+  app.use("/api", Reflect.apply(summarySlotRoutes, undefined, [{}, { pluginWorkerManager }]));
   app.use(errorHandler);
   return app;
 }
@@ -114,6 +116,7 @@ describe("summary slot routes", () => {
     mockAccessService.canUser.mockResolvedValue(true);
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableSummaries: true });
     mockHeartbeatWakeup.mockResolvedValue({ id: "run-1" });
+    mockHeartbeatService.mockReturnValue({ wakeup: mockHeartbeatWakeup });
     mockSummarySlotService.getSlot.mockResolvedValue({ slot: slot(), document: null, generatingIssue: null });
     mockSummarySlotService.listRevisions.mockResolvedValue({ slot: slot(), revisions: [] });
     mockSummarySlotService.generate.mockResolvedValue({
@@ -200,6 +203,16 @@ describe("summary slot routes", () => {
           }),
         }),
       );
+    });
+
+    it("uses the app sandbox worker manager when waking the summary generation task", async () => {
+      const app = await createApp(boardActor);
+      const res = await request(app).post(
+        `/api/companies/${companyId}/summary-slots/project/header/generate`,
+      ).send({ scopeId: projectId });
+      expect(res.status, JSON.stringify(res.body)).toBe(202);
+      expect(mockHeartbeatService).toHaveBeenCalledWith(expect.anything(), { pluginWorkerManager });
+      expect(mockHeartbeatWakeup).toHaveBeenCalledOnce();
     });
 
     it("returns 200 without re-creating a task when a generation is already active", async () => {

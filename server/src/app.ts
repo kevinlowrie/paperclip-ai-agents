@@ -661,7 +661,7 @@ export async function createApp(
   api.use(companySkillPolicyRoutes(db));
   api.use(inboxAgentPolicyRoutes(db));
   api.use(builtInAgentRoutes(db));
-  api.use(summarySlotRoutes(db));
+  api.use(summarySlotRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(statusCardRoutes(db));
   api.use(teamsCatalogRoutes(db));
   // The setup-token login session service. The router builds it and hands it
