@@ -29,10 +29,10 @@ function readTrustedPrWorkflow() {
   const caller = readFileSync(prCallerWorkflow, "utf8");
   assert.match(
     caller,
-    /^\s+uses: paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@master\s*$/m,
-    "pr.yml must call the trusted workflow from CODEOWNERS-protected master",
+    /^\s+uses: \.\/\.github\/workflows\/pr-trusted\.yml\s*$/m,
+    "the fork must load the workflow and companion files from the same revision",
   );
-  // Validate proposed workflow changes locally; CI executes the merged master version.
+  assert.doesNotMatch(caller, /\bpull_request_target\b|\bsecrets:\s*inherit\b/);
   return readFileSync(trustedPrWorkflow, "utf8");
 }
 
@@ -157,8 +157,21 @@ test("shard arguments are validated", () => {
   }
 });
 
-test("pr.yml calls the trusted PR workflow from master", () => {
-  assert.ok(readTrustedPrWorkflow().length > 0);
+test("the fork uses same-revision PR CI without granting access to upstream AWS runners", () => {
+  const workflow = readTrustedPrWorkflow();
+  assert.match(workflow, /github_runner='ubuntu-latest'/);
+  assert.match(workflow, /"\$EVENT_REPOSITORY" == 'paperclipai\/paperclip'.*fail_closed/);
+});
+
+test("the fork's aggregate requires the provider, runner support, and process SSH test lanes", () => {
+  const jobs = readWorkflowJobs(readTrustedPrWorkflow());
+  const supplemental = jobs.get("supplemental_tests");
+  for (const suite of ["Sandbox provider tests", "Runner support suite", "Process SSH unit tests"]) {
+    assert.ok(supplemental.includes(suite), `missing ${suite}`);
+  }
+  const verify = jobs.get("verify");
+  assert.match(verify, /^ {4}needs: \[.*\bsupplemental_tests\b.*\]$/m);
+  assert.match(verify, /test "\$SUPPLEMENTAL_TESTS_RESULT" = "success"/);
 });
 
 test("the trusted PR workflow keeps a stable aggregate check named e2e over the shard matrix", () => {
@@ -221,6 +234,7 @@ test("the trusted PR workflow limits full CI to merge-relevant stack layers", ()
     "typecheck_release_registry",
     "general_tests",
     "verify_paperclip_runner",
+    "supplemental_tests",
     "build",
     "verify_serialized_server",
     "canary_dry_run",
@@ -242,7 +256,7 @@ test("the trusted PR workflow limits full CI to merge-relevant stack layers", ()
   const verify = jobs.get("verify");
   assert.match(
     verify,
-    /^ {4}needs: \[gate, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity\]$/m,
+    /^ {4}needs: \[gate, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity, supplemental_tests\]$/m,
   );
   assert.match(verify, /POLICY_RESULT: \$\{\{ needs\.policy\.result \}\}/);
   assert.match(verify, /test "\$TYPECHECK_RELEASE_REGISTRY_RESULT" = "skipped"/);
@@ -302,8 +316,7 @@ test("the trusted PR workflow passes the shard's spec filter to Playwright witho
 });
 
 test("the trusted PR workflow regenerates stale stacked lockfiles", () => {
-  // Validate the proposed workflow here. The caller executes the merged master
-  // workflow; edits to this workflow take effect after code-owner review and merge.
+  // The caller and its reusable workflow come from the same revision.
   const workflow = readFileSync(trustedPrWorkflow, "utf8");
   assert.match(
     workflow,
@@ -330,7 +343,7 @@ test("the trusted PR workflow regenerates stale stacked lockfiles", () => {
   ) ?? [];
   assert.equal(
     fallbackInstalls.length,
-    7,
+    8,
     "every downstream install job must resolve a stale lockfile inline",
   );
   assert.doesNotMatch(
