@@ -28,7 +28,11 @@ GitHub Actions owns `pnpm-lock.yaml`.
 
 ## Trusted PR Workflow
 
-The PR caller uses `paperclipai/paperclip/.github/workflows/pr-trusted.yml@master`.
+This fork calls `./.github/workflows/pr-trusted.yml` so CI and its scripts are
+from the same revision. Fork PRs use GitHub-hosted runners. The AWS route stays
+restricted to the upstream repository.
+
+Upstream calls `paperclipai/paperclip/.github/workflows/pr-trusted.yml@master`.
 The AWS runner group `paperclip-public-pr` must allow
 `paperclipai/paperclip/.github/workflows/pr-trusted.yml@refs/heads/master`.
 New workflow versions merged into master then receive runner access without a
