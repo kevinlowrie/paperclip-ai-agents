@@ -1426,6 +1426,7 @@ class AuthorityConnection {
   warmTransitionVersion: 1 | null = null;
   identity: DurableRecoveryIdentity | null = null;
   replayOnly = false;
+  eventCommitFailed = false;
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   #closed = false;
@@ -2061,6 +2062,10 @@ export class DurablePrpControlPlane {
     connection: AuthorityConnection,
     wire: unknown,
   ): Promise<void> {
+    // A failed durable commit leaves a hole in this connection's event stream.
+    // Do not process its buffered suffix (including lifecycle results) until
+    // the runner replays it on a new connection. Ordinary close still drains.
+    if (connection.eventCommitFailed) return;
     this.#store.assertWritable();
     let envelope: Record<string, unknown>;
     try {
@@ -3181,6 +3186,7 @@ export class DurablePrpControlPlane {
     try {
       await this.#onCommittedEvent?.(event);
     } catch (error) {
+      connection.eventCommitFailed = true;
       if (error instanceof NativeSessionProtocolIntegrityError) {
         this.#failProtocolIntegrity(connection, error);
       } else {
