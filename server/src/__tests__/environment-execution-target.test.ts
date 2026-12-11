@@ -13,6 +13,7 @@ import {
   runWithoutActiveStep,
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
+import { ManagedHandoffInvalid } from "@paperclipai/adapter-utils/managed-ssh-handoff";
 import {
   DEFAULT_SANDBOX_REMOTE_CWD,
   resolveEnvironmentExecutionTarget,
@@ -301,25 +302,48 @@ describe("resolveEnvironmentExecutionTarget", () => {
     }
   });
 
-  it("returns null for adapters without remote-managed environment support", async () => {
-    for (const driver of ["sandbox", "ssh"] as const) {
-      const target = await resolveEnvironmentExecutionTarget({
-        db: {} as never,
-        companyId: "company-1",
-        adapterType: "process",
-        environment: {
-          id: "env-1",
-          driver,
-          config: { provider: "fake-plugin" },
-        },
-        leaseId: "lease-1",
-        leaseMetadata: {},
-        lease: null,
-        environmentRuntime: null,
-      });
+  it.each([
+    { adapterType: "http", driver: "sandbox" },
+    { adapterType: "http", driver: "ssh" },
+    { adapterType: "process", driver: "sandbox" },
+  ])("returns null for unsupported $adapterType targets on $driver", async ({ adapterType, driver }) => {
+    const target = await resolveEnvironmentExecutionTarget({
+      db: {} as never,
+      companyId: "company-1",
+      adapterType,
+      environment: {
+        id: "env-1",
+        driver,
+        config: { provider: "fake-plugin" },
+      },
+      leaseId: "lease-1",
+      leaseMetadata: {},
+      lease: null,
+      environmentRuntime: null,
+    });
 
-      expect(target, `driver ${driver}`).toBeNull();
-    }
+    expect(target).toBeNull();
+    expect(mockResolveEnvironmentDriverConfigForRuntime).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invalid process SSH handoff before resolving target configuration", async () => {
+    const resolution = resolveEnvironmentExecutionTarget({
+      db: {} as never,
+      companyId: "11111111-1111-4111-8111-111111111111",
+      adapterType: "process",
+      environment: {
+        id: "22222222-2222-4222-8222-222222222222",
+        driver: "ssh",
+        config: {},
+      },
+      leaseId: "invalid-lease-id",
+      leaseMetadata: {},
+      lease: null,
+      environmentRuntime: null,
+    });
+
+    await expect(resolution).rejects.toBeInstanceOf(ManagedHandoffInvalid);
+    await expect(resolution).rejects.toMatchObject({ code: "managed_handoff_invalid" });
     expect(mockResolveEnvironmentDriverConfigForRuntime).not.toHaveBeenCalled();
   });
 
