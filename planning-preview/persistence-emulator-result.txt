@@ -1,0 +1,5 @@
+Isolated real Firestore emulator, anonymous auth, synthetic schedule. Not Firebase browser/live IAM.
+.                                                                        [100%]
+1 passed in 3.49s
+
+exit=0
